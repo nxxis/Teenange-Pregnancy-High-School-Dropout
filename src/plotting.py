@@ -1,10 +1,12 @@
 """
-Shared publication-quality plotting style, used by analysis.py and
-modeling.py so every figure in figures/ looks like part of the same paper.
+Shared figure style for analysis.py, robustness.py and modeling.py, so all
+figures in figures/ use the same fonts, colors and layout.
 """
 
 import matplotlib.pyplot as plt
 
+# One fixed color per race/ethnicity group, so a group has the same color
+# in every figure.
 RACE_PALETTE = {
     "White": "#4C72B0",
     "Black": "#DD8452",
@@ -18,6 +20,8 @@ RACE_PALETTE = {
 
 
 def set_style() -> None:
+    """Apply the shared matplotlib settings. Call at the start of each
+    figure function (it only changes global rcParams)."""
     plt.rcParams.update({
         "figure.dpi": 150,
         "savefig.dpi": 300,

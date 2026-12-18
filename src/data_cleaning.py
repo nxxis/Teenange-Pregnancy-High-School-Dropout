@@ -1,15 +1,18 @@
 """
-Source-specific cleaning for the teen birth / dropout project, plus the
-final merge into the design doc's recommended analytical structure
-(design_document.pdf section 8).
+Cleans each raw data source and merges them into one analytical dataset
+with one row per state x race/ethnicity group (design_document.pdf
+section 8).
 
-Study period: 2017-2021. All three sources below
-cover this exact window using ACS 5-year estimates (poverty, insurance) or
-NCES's own 2017-2021 5-year-average table (dropout), or an aggregate of
-CDC WONDER's annual panel summed across 2017-2021 (teen fertility) --
-matching design_document.pdf section 7.2 point 4: do not mix annual and
-five-year-average estimates without explicitly modeling the difference.
-Here, both sides of the merge are genuinely 5-year windows.
+Study period is 2017-2021 for every source:
+  - Dropout:   NCES Digest Table 219.85b, already a 2017-2021 average.
+  - Fertility: CDC WONDER annual natality data, births and population
+               summed over 2017-2021 and then divided.
+  - Covariates: ACS 2017-2021 5-year estimates (child poverty, uninsured).
+Using the same five-year window everywhere avoids mixing annual and
+five-year figures (design doc section 7.2, point 4).
+
+Run from the repository root:
+    python3 src/data_cleaning.py
 """
 
 import json
@@ -26,14 +29,19 @@ from harmonization import (
     harmonize_wonder_race,
 )
 
+# Study window. STUDY_YEARS filters the annual WONDER rows; STUDY_PERIOD is
+# the label written to every output row.
 STUDY_YEARS = [2017, 2018, 2019, 2020, 2021]
 STUDY_PERIOD = "2017-2021"
 
+# Raw inputs (download steps are in the README's "Data sources" section).
 DROPOUT_XLSX = "data/raw/tabn219.85b.xlsx"
 NATALITY_CSV = "data/raw/Natality, 2016-2024 expanded.csv"
 ACS_POVERTY_JSON = "data/raw/ACS_S1701_2017-2021_state.json"
 ACS_INSURANCE_JSON = "data/raw/ACS_S2701_2017-2021_state.json"
 
+# Cleaned outputs. The three per-source files are kept for inspection; the
+# analysis scripts read only the master file.
 OUTPUT_DROPOUT = "data/processed/dropout_status_2017_2021.csv"
 OUTPUT_NATALITY = "data/processed/teen_fertility_2017_2021.csv"
 OUTPUT_ACS = "data/processed/acs_covariates_2017_2021.csv"
@@ -43,13 +51,15 @@ OUTPUT_MASTER = "data/processed/master_analytical_dataset.csv"
 # --- 1. NCES status dropout rate (Table 219.85b) -------------------------
 
 def _parse_dropout_cell(value, flag, se):
-    """One (value, flag, se) triple from the raw table -> (rate, se, quality_flag).
+    """Convert one (value, flag, se) cell group from Table 219.85b into
+    (rate, se, quality_flag).
 
-    Suppression notation (verified against the file's own footnotes):
-      '‡' as the value  -> reporting standards not met (too few cases / CV>=50%)
-      '†' as the SE      -> not applicable
-      '!' as the flag    -> unreliable but retained (CV 30-50%)
-      ' ' as the flag     -> reliable
+    The table marks data quality with symbols (see its footnotes):
+      value '‡'  -> reporting standards not met (too few cases or CV >= 50%)
+      SE '†'     -> not applicable
+      flag '!'   -> interpret with caution (CV 30-50%); value is kept
+      flag blank -> reliable
+    Suppressed cells become NaN, never zero.
     """
     value_str = str(value).strip()
     se_str = str(se).strip()
@@ -62,8 +72,17 @@ def _parse_dropout_cell(value, flag, se):
 
 
 def load_dropout() -> pd.DataFrame:
+    """Read NCES Table 219.85b (status dropout rate, ages 16-24) and return
+    it in long format: one row per state x race/ethnicity, with rate, SE,
+    quality flag, harmonized race fields, FIPS code and source columns.
+
+    The spreadsheet is wide: each race group spans three adjacent columns
+    (rate, reliability flag, standard error), and the group name appears
+    only above the first of the three, in row 3 of the sheet.
+    """
     raw = pd.read_excel(DROPOUT_XLSX, sheet_name=0, header=None)
 
+    # Map each race group name to the column index where its block starts.
     group_header_row = raw.iloc[2, :]
     race_starts = {
         str(group_header_row[c]).strip(): c
@@ -71,8 +90,9 @@ def load_dropout() -> pd.DataFrame:
         if isinstance(group_header_row[c], str) and group_header_row[c].strip()
     }
 
-    # Data rows: after the two header rows + column-number row, up to
-    # "Other jurisdictions" (Puerto Rico) at the bottom of the state list.
+    # State rows start at row 5 (index 4, after the header rows and a row of
+    # column numbers) and end just before the "Other jurisdictions" heading
+    # that introduces Puerto Rico.
     state_col = raw.iloc[:, 0].astype(str).str.strip()
     data_start = 4
     data_end = state_col[state_col == "Other jurisdictions"].index[0]
@@ -80,6 +100,7 @@ def load_dropout() -> pd.DataFrame:
     data["state"] = data.iloc[:, 0].astype(str).str.strip()
     data = data[data["state"].isin(US_STATES_PLUS_DC)]
 
+    # Unpivot: one record per (state, race group).
     records = []
     for _, row in data.iterrows():
         for race_label, col in race_starts.items():
@@ -104,9 +125,22 @@ def load_dropout() -> pd.DataFrame:
     return long_df
 
 
-# --- 2. CDC WONDER teen fertility rate, aggregated 2016-2024 -> 2017-2021 -
+# --- 2. CDC WONDER teen fertility rate (2017-2021 from the 2016-2024 file) --
 
 def load_natality() -> pd.DataFrame:
+    """Read the CDC WONDER natality export (mothers aged 15-19) and return
+    one row per state x race with 2017-2021 births, the 15-19 female
+    population, and the teen fertility rate per 1,000.
+
+    The rate is computed from five-year sums (total births / total
+    population x 1,000), not as an average of annual rates. If any of the
+    five years is suppressed or missing for a state/race, the whole
+    five-year value is set to NaN rather than summing the remaining years,
+    which would understate the rate.
+    """
+    # WONDER appends query notes below the data. They load as rows with no
+    # Year (dropped next); on_bad_lines="skip" discards the few note lines
+    # whose commas make them unparseable.
     df = pd.read_csv(NATALITY_CSV, on_bad_lines="skip")
     df = df.dropna(subset=["Year"]).copy()
     df["Year"] = df["Year"].astype(int)
@@ -158,6 +192,9 @@ def load_natality() -> pd.DataFrame:
 # --- 3. ACS 5-year 2017-2021 socioeconomic covariates (state-level) ------
 
 def _load_acs_json(path: str, value_col: str, moe_col: str, out_name: str, out_moe_name: str) -> pd.DataFrame:
+    """Read a Census API JSON response (first row = header) and return
+    columns state, `out_name` (estimate) and `out_moe_name` (margin of
+    error) for the 50 states + DC."""
     with open(path) as f:
         data = json.load(f)
     header, rows = data[0], data[1:]
@@ -174,7 +211,10 @@ def _load_acs_json(path: str, value_col: str, moe_col: str, out_name: str, out_m
 
 
 def load_acs() -> pd.DataFrame:
-    # Column IDs verified against source:
+    """Return the two state-level ACS covariates (child poverty rate and
+    child uninsured rate) with their margins of error. These are not broken
+    down by race, so every race row in a state gets the same values."""
+    # ACS variable IDs:
     #   S1701_C03_002E = percent below poverty, under 18 years
     #   S2701_C05_011E = percent UNINSURED, under 19 years
     poverty = _load_acs_json(
@@ -185,9 +225,9 @@ def load_acs() -> pd.DataFrame:
         ACS_INSURANCE_JSON, "S2701_C05_011E", "S2701_C05_011M",
         "uninsured_rate", "uninsured_rate_moe",
     )
-    # Named `uninsured_rate`, not the design doc's generic `insurance_rate`:
-    # S2701_C05_011E is the UNINSURED percent, and a generic name invited
-    # reading it backwards in tables and figures.
+    # The column is named `uninsured_rate` (the design doc says
+    # `insurance_rate`) because the ACS figure is the percent WITHOUT
+    # insurance; the clearer name prevents reading it the wrong way round.
 
     merged = poverty.merge(insurance, on="state", how="inner")
     merged = add_fips(merged)
@@ -201,6 +241,13 @@ def load_acs() -> pd.DataFrame:
 # --- 4. Final merge -------------------------------------------------------
 
 def build_master_dataset() -> pd.DataFrame:
+    """Merge dropout, fertility and ACS data into the analytical dataset.
+
+    Dropout is the base table (51 states x 8 groups), so every dropout row
+    is kept. Fertility is joined on FIPS + harmonized race (left join;
+    Hispanic and Total get NaN because WONDER has no matching value), and
+    the state-level ACS covariates are joined on FIPS alone.
+    """
     dropout = load_dropout()
     natality = load_natality()
     acs = load_acs()
@@ -231,9 +278,11 @@ def build_master_dataset() -> pd.DataFrame:
 
 
 def generate_data_dictionary(master: pd.DataFrame, out_path: str = "docs/data_dictionary.xlsx") -> None:
-    """design_document.pdf section 9, point 9: create a data dictionary
-    before modeling. Generated from code (not hand-edited), per section 15,
-    point 8."""
+    """Write docs/data_dictionary.xlsx listing every column of the master
+    dataset with its dtype and definition (design doc section 9, point 9).
+    Definitions live here in code so the dictionary is regenerated with the
+    data instead of being edited by hand. A column missing from
+    `definitions` is listed as undocumented so it is easy to spot."""
     definitions = {
         "state": "State name (50 states + DC)",
         "fips": "2-digit state FIPS code, primary geographic join key (design doc sec. 9 pt. 1)",
@@ -273,6 +322,7 @@ def generate_data_dictionary(master: pd.DataFrame, out_path: str = "docs/data_di
 
 
 if __name__ == "__main__":
+    # Save each cleaned source, then the merged dataset and its dictionary.
     dropout = load_dropout()
     dropout.to_csv(OUTPUT_DROPOUT, index=False)
     print(f"Dropout: {len(dropout)} rows -> {OUTPUT_DROPOUT}")

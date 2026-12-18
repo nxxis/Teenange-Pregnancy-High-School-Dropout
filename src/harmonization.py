@@ -1,26 +1,29 @@
 """
-Geographic and race/ethnicity harmonization for the teen birth / dropout project.
+Geographic and race/ethnicity harmonization shared by every data source.
 
-Per design_document.pdf section 9 ("Data Harmonization Strategy"):
-  - state FIPS codes are the primary geographic key, not state names
-  - a standardized race/ethnicity field is only created after documenting how
-    each source defines race and Hispanic origin
-  - an `original_category` field is retained so source values are recoverable
-  - CDC "single race" categories are NOT assumed identical to NCES categories
+Follows design_document.pdf section 9 ("Data Harmonization Strategy"):
+  - state FIPS codes are the geographic join key, not state names
+  - each source's race/ethnicity labels are mapped to one canonical set
+    through an explicit crosswalk, with the source's own definition recorded
+  - the source label is kept in `original_category` so it can be recovered
+  - CDC "single race" categories are not assumed identical to NCES categories
 
-This module resolves design_document.pdf section 19, decision #3 ("which
-race/ethnicity categories are sufficiently comparable across CDC and
-NCES/ACS"): NCES Table 219.85b explicitly excludes Hispanic ethnicity from
-its race categories (its own footnote: "Race categories exclude persons of
-Hispanic ethnicity"). CDC WONDER's "Mother's Single Race 6" pull does NOT
-exclude Hispanic ethnicity (Hispanic origin was left "All Origins"), so each
-WONDER race bucket mixes Hispanic and non-Hispanic mothers. This is a real,
-irreducible mismatch at the individual-category level -- it is documented
-here via `race_comparable_to_nces`, not silently mapped away.
+Why the race categories do not line up exactly (design doc section 19,
+decision #3): NCES Table 219.85b excludes Hispanic persons from its race
+categories (table footnote: "Race categories exclude persons of Hispanic
+ethnicity"). Our CDC WONDER natality query left Hispanic origin at
+"All Origins", so each WONDER race category includes both Hispanic and
+non-Hispanic mothers. The two sources therefore define "White", "Black",
+etc. slightly differently. Rather than hide this, every row carries a
+`race_comparable_to_nces` flag saying which definition it uses.
 """
 
 import pandas as pd
 
+# --- Geographic lookups ---------------------------------------------------
+
+# Two-digit Census FIPS code for each of the 50 states plus DC. This is the
+# join key used by every merge in data_cleaning.py.
 STATE_FIPS = {
     "Alabama": "01", "Alaska": "02", "Arizona": "04", "Arkansas": "05",
     "California": "06", "Colorado": "08", "Connecticut": "09", "Delaware": "10",
@@ -37,10 +40,13 @@ STATE_FIPS = {
     "Wisconsin": "55", "Wyoming": "56",
 }
 
+# Used to filter raw tables down to the 51 study jurisdictions (drops rows
+# such as "United States", Puerto Rico, and footnote text).
 US_STATES_PLUS_DC = set(STATE_FIPS.keys())
 
-# USPS postal abbreviations, needed for choropleth map location codes
-# (distinct from FIPS -- kept separate since they serve different purposes).
+# USPS postal abbreviations. Plotly's US choropleth maps identify states by
+# these codes, so they are needed for the maps only; they are never used
+# as a join key.
 STATE_ABBREV = {
     "Alabama": "AL", "Alaska": "AK", "Arizona": "AZ", "Arkansas": "AR",
     "California": "CA", "Colorado": "CO", "Connecticut": "CT", "Delaware": "DE",
@@ -59,14 +65,17 @@ STATE_ABBREV = {
 
 
 def add_state_abbrev(df: pd.DataFrame, state_col: str = "state") -> pd.DataFrame:
+    """Return a copy of `df` with a `state_abbrev` column (e.g. "MD")
+    looked up from the state-name column."""
     df = df.copy()
     df["state_abbrev"] = df[state_col].map(STATE_ABBREV)
     return df
 
-# Standard Census Bureau 4-region scheme, used for RQ4's geographic
-# comparison in place of state fixed effects (51 state dummies would leave
-# too few residual degrees of freedom at this sample size). DC is grouped
-# with the South region, matching Census Bureau convention.
+
+# Census Bureau 4-region scheme. Region is the geographic variable in the
+# main regressions (RQ4): 51 state dummies cannot be combined with the
+# state-level poverty and insurance covariates, and would use up most of
+# the degrees of freedom. DC is in the South, as in the Census definition.
 CENSUS_REGION = {
     "Connecticut": "Northeast", "Maine": "Northeast", "Massachusetts": "Northeast",
     "New Hampshire": "Northeast", "Rhode Island": "Northeast", "Vermont": "Northeast",
@@ -91,10 +100,10 @@ CENSUS_REGION = {
 }
 
 
-# Approximate geographic centers (lat, lon in degrees), used only to build
-# a k-nearest-neighbor spatial weights matrix for the Moran's I residual
-# check in robustness.py -- precision to ~0.5 degree is ample for ranking
-# neighbors. Not a join key.
+# Approximate geographic center of each state as (latitude, longitude) in
+# degrees. Used only in robustness.py to measure distances between states
+# for the spatial checks (Moran's I neighbors and Conley standard errors).
+# Accuracy of about half a degree is enough for that purpose.
 STATE_CENTROID = {
     "Alabama": (32.8, -86.8), "Alaska": (64.7, -152.5), "Arizona": (34.3, -111.7),
     "Arkansas": (34.9, -92.4), "California": (37.2, -119.5), "Colorado": (39.0, -105.5),
@@ -117,34 +126,36 @@ STATE_CENTROID = {
 
 
 def add_census_region(df: pd.DataFrame, state_col: str = "state") -> pd.DataFrame:
+    """Return a copy of `df` with a `census_region` column (Northeast,
+    Midwest, South or West) looked up from the state-name column."""
     df = df.copy()
     df["census_region"] = df[state_col].map(CENSUS_REGION)
     return df
 
 
 def add_fips(df: pd.DataFrame, state_col: str = "state") -> pd.DataFrame:
-    """Add a `fips` column from a state-name column. Rows for states not in the
-    50-states-plus-DC list (e.g. Puerto Rico, 'United States') get NaN and
-    should be dropped explicitly by the caller, not silently kept."""
+    """Return a copy of `df` with a two-digit `fips` column looked up from
+    the state-name column. Names outside the 50 states + DC (e.g. Puerto
+    Rico, "United States") get NaN; callers filter those rows out first."""
     df = df.copy()
     df["fips"] = df[state_col].map(STATE_FIPS)
     return df
 
 
-# --- Race/ethnicity crosswalk -------------------------------------------
+# --- Race/ethnicity crosswalk ---------------------------------------------
 
-# Canonical categories used across the merged dataset. NCES's own 8-category
-# scheme is used as the canonical set because it is the more granular of the
-# two (it separates Hispanic ethnicity); WONDER categories are mapped onto it
-# with the mismatch flagged, not hidden.
+# Canonical categories used in the merged dataset. These follow NCES's
+# 8-category scheme because it is the more detailed of the two sources
+# (it reports Hispanic as its own group). WONDER labels are mapped onto
+# these names, with the definitional difference recorded per row.
 CANONICAL_RACE_ETHNICITY = [
     "Total", "White", "Black", "Hispanic", "Asian",
     "Pacific Islander", "American Indian/Alaska Native", "Two or more races",
 ]
 
-# NCES Table 219.85b columns -> canonical label.
-# NCES footnote: "Race categories exclude persons of Hispanic ethnicity."
-# So every category here except "Hispanic" itself and "Total" is non-Hispanic.
+# NCES Table 219.85b column header -> canonical label and definition.
+# Per the NCES footnote, every race category except "Hispanic" and "Total"
+# counts non-Hispanic persons only.
 NCES_RACE_CROSSWALK = {
     "Total": {
         "canonical": "Total",
@@ -188,12 +199,12 @@ NCES_RACE_CROSSWALK = {
     },
 }
 
-# CDC WONDER "Mother's Single Race 6" categories -> canonical label.
-# Mother's Hispanic Origin was left "All Origins" in the WONDER query
-# (design_document.pdf section 7.1, point 3), so NONE of these categories
-# exclude Hispanic ethnicity -- they mix Hispanic and non-Hispanic mothers.
-# `race_comparable_to_nces` is False everywhere. "Total" is not available
-# from WONDER at all (suppression constraints), so it is omitted here.
+# CDC WONDER "Mother's Single Race 6" label -> canonical label and definition.
+# The WONDER query left Mother's Hispanic Origin at "All Origins" (design
+# doc section 7.1, point 3), so each category includes Hispanic and
+# non-Hispanic mothers; `race_comparable_to_nces` is therefore False for all
+# of them. WONDER provides no all-races "Total" row for this query, so there
+# is no entry for it here.
 WONDER_RACE_CROSSWALK = {
     "White": {
         "canonical": "White",
@@ -227,39 +238,46 @@ WONDER_RACE_CROSSWALK = {
     },
 }
 
-# WONDER rows that are always 0 births / "Not Available" population for every
-# state and year -- structural placeholders in WONDER's race scheme, not real
-# suppressed data. Drop these before harmonizing.
+# WONDER export rows that hold 0 births and a "Not Available" population for
+# every state and year. They are placeholders in WONDER's output format, not
+# suppressed data, and are dropped before harmonizing.
 WONDER_PLACEHOLDER_CATEGORIES = {"Unknown or Not Stated", "Not Available", "Not Reported"}
 
 
-def harmonize_nces_race(df: pd.DataFrame, race_col: str = "race_ethnicity") -> pd.DataFrame:
-    """Attach canonical race/ethnicity + comparability metadata for NCES rows,
-    retaining the original category in `original_category`."""
+def _apply_race_crosswalk(df: pd.DataFrame, race_col: str, crosswalk: dict) -> pd.DataFrame:
+    """Copy the source label to `original_category`, then replace
+    `race_ethnicity` with the canonical label and add `race_definition` and
+    `race_comparable_to_nces` from the crosswalk. An unknown label raises a
+    KeyError, so new source categories cannot slip through unmapped."""
     df = df.copy()
     df["original_category"] = df[race_col]
-    df["race_ethnicity"] = df[race_col].map(lambda r: NCES_RACE_CROSSWALK[r]["canonical"])
-    df["race_definition"] = df["original_category"].map(lambda r: NCES_RACE_CROSSWALK[r]["race_definition"])
-    df["race_comparable_to_nces"] = df["original_category"].map(lambda r: NCES_RACE_CROSSWALK[r]["race_comparable_to_nces"])
+    for out_col, field in [("race_ethnicity", "canonical"),
+                           ("race_definition", "race_definition"),
+                           ("race_comparable_to_nces", "race_comparable_to_nces")]:
+        df[out_col] = df["original_category"].map(lambda r: crosswalk[r][field])
     return df
+
+
+def harmonize_nces_race(df: pd.DataFrame, race_col: str = "race_ethnicity") -> pd.DataFrame:
+    """Map NCES race labels to the canonical categories (see
+    NCES_RACE_CROSSWALK), keeping the source label in `original_category`."""
+    return _apply_race_crosswalk(df, race_col, NCES_RACE_CROSSWALK)
 
 
 def harmonize_wonder_race(df: pd.DataFrame, race_col: str = "race_ethnicity") -> pd.DataFrame:
-    """Attach canonical race/ethnicity + comparability metadata for WONDER
-    rows, retaining the original category in `original_category`. Rows in
-    WONDER_PLACEHOLDER_CATEGORIES must already be dropped by the caller."""
-    df = df.copy()
-    df["original_category"] = df[race_col]
-    df["race_ethnicity"] = df[race_col].map(lambda r: WONDER_RACE_CROSSWALK[r]["canonical"])
-    df["race_definition"] = df["original_category"].map(lambda r: WONDER_RACE_CROSSWALK[r]["race_definition"])
-    df["race_comparable_to_nces"] = df["original_category"].map(lambda r: WONDER_RACE_CROSSWALK[r]["race_comparable_to_nces"])
-    return df
+    """Map CDC WONDER race labels to the canonical categories (see
+    WONDER_RACE_CROSSWALK), keeping the source label in `original_category`.
+    Placeholder rows (WONDER_PLACEHOLDER_CATEGORIES) must be dropped first."""
+    return _apply_race_crosswalk(df, race_col, WONDER_RACE_CROSSWALK)
 
 
 def check_duplicates(df: pd.DataFrame, keys: list[str], label: str) -> None:
-    """Design doc section 9, point 8: check duplicates after every merge,
-    keyed on state + year/period + demographic group. Raises rather than
-    warns -- a duplicate key silently corrupts every downstream rate."""
+    """Raise ValueError if any combination of `keys` appears more than once.
+
+    Called after every load and merge (design doc section 9, point 8). It
+    raises instead of warning because a duplicated state/group row would
+    be double-counted in every rate computed downstream. `label` names the
+    calling step in the error message."""
     dupes = df[df.duplicated(subset=keys, keep=False)]
     if len(dupes):
         raise ValueError(

@@ -1,23 +1,20 @@
 """
-Advanced robustness and sensitivity checks for the Phase 3 association
-(design_document.pdf sec. 10.3 pt. 7, sec. 11), run on the same analytic
-sample and model specifications as src/analysis.py:
+Sensitivity checks for the Phase 3 fertility-dropout association
+(design_document.pdf sec. 10.3 pt. 7 and sec. 11). Uses the same sample
+and model formulas as src/analysis.py.
 
-  1. Oster (2019) coefficient stability -- how strong would selection on
-     unobservables have to be, relative to the observed controls, to drive
-     the fertility coefficient to zero? (delta; >1 is the usual benchmark)
-  2. Wild cluster bootstrap-t (restricted, Webb weights) p-values -- the
-     cluster-robust p-values in analysis.py rest on 51 state clusters,
-     where asymptotic cluster SEs can over-reject; this is the standard
-     small-cluster correction (Cameron, Gelbach & Miller 2008; Webb 2023).
-  3. Spatial dependence -- Moran's I on state-level model residuals with
-     k-nearest-neighbor weights, permutation p-value; and Conley spatial-HAC
-     standard errors that allow residual correlation between nearby states.
-  4. Leave-one-state-out and leave-one-race-group-out refits -- is any
-     single state or group driving the result?
-  5. Shapley (LMG) decomposition of the weighted R^2 across predictor
-     groups -- how much explained variance belongs to fertility vs.
-     poverty, uninsurance, region, and race (RQ5).
+  1. Oster (2019) coefficient stability: how strong would unmeasured
+     confounding have to be, relative to the measured controls, to push
+     the fertility coefficient to zero? (delta above 1 is the usual bar)
+  2. Wild cluster bootstrap p-values: with only 51 state clusters, the
+     usual cluster-robust p-values can be too small. This bootstrap is
+     the standard correction (Cameron, Gelbach & Miller 2008; Webb 2023).
+  3. Spatial dependence: Moran's I on state-level residuals, and Conley
+     standard errors that allow nearby states' residuals to be correlated.
+  4. Leave-one-out refits: does any single state or race group drive the
+     result?
+  5. Shapley (LMG) R^2 decomposition: how much of the explained variance
+     belongs to fertility vs. poverty, uninsurance, region and race (RQ5).
 
 Run from the repository root after src/data_cleaning.py:
     python3 src/robustness.py
@@ -42,18 +39,20 @@ from analysis import (
 from harmonization import STATE_CENTROID
 from plotting import set_style
 
-# numpy 2.0 linked against macOS Accelerate emits spurious "divide by zero /
-# overflow / invalid value encountered in matmul" RuntimeWarnings even for
-# well-conditioned inputs (reproducible with random matrices). Results are
-# checked for finiteness explicitly below instead.
+# numpy 2.x on macOS (Accelerate BLAS) emits false "divide by zero /
+# overflow / invalid value encountered in matmul" warnings even for
+# well-conditioned matrices. They are silenced here; _cluster_t checks its
+# results for non-finite values instead.
 warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
 
 RANDOM_SEED = 42
-N_BOOT = 9999
-N_PERM = 9999
-K_NEIGHBORS = 5
-TERM = "teen_fertility_rate"
+N_BOOT = 9999          # wild bootstrap replications
+N_PERM = 9999          # Moran's I permutations
+K_NEIGHBORS = 5        # neighbors per state in the Moran's I weights
+TERM = "teen_fertility_rate"   # the coefficient every check focuses on
 
+# Regression-ladder models from analysis.phase3_regression_ladder that the
+# checks below are run on (M2 is not needed here).
 LADDER_FORMULAS = {
     "M1": "dropout_rate ~ teen_fertility_rate",
     "M3": MULTIVARIABLE_FORMULA,
@@ -63,22 +62,27 @@ LADDER_FORMULAS = {
 
 
 def _wls(formula: str, sub: pd.DataFrame):
+    """Plain inverse-variance WLS fit (no clustering), for when only the
+    coefficients, residuals or R^2 are needed."""
     return smf.wls(formula, data=sub, weights=sub["weight"]).fit()
 
 
 # --- 1. Oster coefficient stability ----------------------------------------
 
 def oster_delta(df: pd.DataFrame) -> pd.DataFrame:
-    """Oster (2019) approximate bias-adjusted coefficient and the delta at
-    which the fertility coefficient would be zero, comparing M1 (no
-    controls) against each controlled model. Uses weighted R^2 since every
-    model is WLS. R_max is reported at Oster's recommended 1.3 x R_controlled
-    (capped at 1) and at the conservative bound R_max = 1.
+    """Oster (2019) coefficient stability, comparing M1 (no controls) with
+    each controlled model (M3, M4, M5).
 
-    delta = 1 means unobservables would need to be as important as all the
-    observed controls together; |delta| > 1 is the conventional threshold for
-    a robust result. beta_star is the coefficient after adjusting for
-    proportional selection with delta = 1."""
+    delta is how important unmeasured confounders would need to be,
+    relative to the measured controls, to make the fertility coefficient
+    zero; |delta| > 1 is the usual threshold for a robust result.
+    beta_star is the coefficient adjusted for confounding at delta = 1.
+
+    Both depend on R_max, the R^2 a model with all confounders would
+    reach. It is reported at Oster's suggested 1.3 x R^2 of the controlled
+    model (capped at 1) and at the most conservative value, 1. Weighted
+    R^2 is used because all models are WLS. Formulas are Oster's linear
+    approximation."""
     sub = association_sample(df)
     base = _wls(LADDER_FORMULAS["M1"], sub)
     b0, r0 = base.params[TERM], base.rsquared
@@ -102,18 +106,27 @@ def oster_delta(df: pd.DataFrame) -> pd.DataFrame:
 
 # --- 2. Wild cluster bootstrap ---------------------------------------------
 
+# Webb six-point weight distribution (mean 0, variance 1). Recommended over
+# the two-point Rademacher weights when there are few clusters.
 _WEBB = np.array([-np.sqrt(1.5), -1.0, -np.sqrt(0.5), np.sqrt(0.5), 1.0, np.sqrt(1.5)])
 
 
 def _cluster_t(X, y_mat, k, cluster_idx, n_clusters, bread):
-    """CR1 cluster-robust t-statistic for coefficient k, vectorized over
-    the columns of y_mat (one column per bootstrap draw)."""
+    """Cluster-robust (CR1) t-statistic for coefficient k.
+
+    Each column of y_mat is one outcome vector (the observed data or one
+    bootstrap draw), so all draws are computed in one pass. `bread` is
+    (X'X)^-1 and `cluster_idx` gives each row's cluster number. Returns
+    (t, beta_k, se_k), one value per column."""
     n, p = X.shape
     beta = bread @ X.T @ y_mat
     resid = y_mat - X @ beta
+    # Sandwich variance for one coefficient: sum over clusters of the
+    # squared cluster score for row k of (X'X)^-1 X'.
     z = X @ bread[k]
     scores = np.zeros((n_clusters, y_mat.shape[1]))
     np.add.at(scores, cluster_idx, z[:, None] * resid)
+    # CR1 small-sample correction, the same one statsmodels applies.
     c = (n_clusters / (n_clusters - 1)) * ((n - 1) / (n - p))
     se = np.sqrt(c * (scores ** 2).sum(axis=0))
     if not (np.all(np.isfinite(beta[k])) and np.all(np.isfinite(se))):
@@ -122,10 +135,18 @@ def _cluster_t(X, y_mat, k, cluster_idx, n_clusters, bread):
 
 
 def wild_cluster_bootstrap(df: pd.DataFrame) -> pd.DataFrame:
-    """Restricted (null-imposed) wild cluster bootstrap-t for H0: fertility
-    coefficient = 0, Webb six-point weights drawn per state, on the
-    whitened (WLS) model. Also reports a 95% CI by inverting the bootstrap-t
-    distribution of the unrestricted fit."""
+    """Wild cluster bootstrap-t for H0: fertility coefficient = 0, for M3,
+    M4 and M5.
+
+    p-value: the model is refit without the fertility term (imposing the
+    null), and new outcomes are built by flipping that model's residuals
+    with one Webb weight per state. The p-value is the share of bootstrap
+    |t| values at least as large as the observed |t|.
+
+    95% CI: the same procedure without imposing the null, using the
+    percentiles of the bootstrap t-distribution.
+
+    Works on the whitened data, so the bootstrap reproduces the WLS fit."""
     sub = association_sample(df)
     rng = np.random.default_rng(RANDOM_SEED)
     codes, cluster_idx = np.unique(sub["fips"].values, return_inverse=True)
@@ -142,6 +163,7 @@ def wild_cluster_bootstrap(df: pd.DataFrame) -> pd.DataFrame:
         t_obs, b_obs, se_obs = t_obs[0], b_obs[0], se_obs[0]
 
         # Restricted fit: drop the fertility column, i.e. impose beta_k = 0.
+        # Each state's rows share one random weight (v is indexed by cluster).
         X_r = np.delete(X, k, axis=1)
         beta_r = np.linalg.lstsq(X_r, y, rcond=None)[0]
         fit_r = X_r @ beta_r
@@ -150,7 +172,8 @@ def wild_cluster_bootstrap(df: pd.DataFrame) -> pd.DataFrame:
         t_boot, _, _ = _cluster_t(X, fit_r[:, None] + u_r[:, None] * v, k, cluster_idx, G, bread)
         p_wild = (np.abs(t_boot) >= abs(t_obs)).mean()
 
-        # Unrestricted bootstrap-t for a CI.
+        # Unrestricted bootstrap-t for the CI: center each draw's t-statistic
+        # at the observed coefficient, then invert its percentiles.
         fit_u = X @ (bread @ X.T @ y)
         u_u = y - fit_u
         v2 = _WEBB[rng.integers(0, 6, size=(G, N_BOOT))][cluster_idx]
@@ -174,6 +197,8 @@ def wild_cluster_bootstrap(df: pd.DataFrame) -> pd.DataFrame:
 # --- 3. Spatial dependence ---------------------------------------------------
 
 def _knn_weights(states: list[str], k: int) -> np.ndarray:
+    """Row-standardized spatial weights: each state's k nearest states by
+    great-circle distance between centroids get weight 1/k, all others 0."""
     lat = np.radians([STATE_CENTROID[s][0] for s in states])
     lon = np.radians([STATE_CENTROID[s][1] for s in states])
     dlat = lat[:, None] - lat[None, :]
@@ -188,17 +213,22 @@ def _knn_weights(states: list[str], k: int) -> np.ndarray:
 
 
 def _morans_i(x: np.ndarray, W: np.ndarray) -> float:
+    """Moran's I of values x under weights W. Positive values mean
+    neighboring states have similar values."""
     z = x - x.mean()
     return (len(x) / W.sum()) * (z @ W @ z) / (z @ z)
 
 
 def spatial_moran(df: pd.DataFrame) -> pd.DataFrame:
-    """Moran's I of state-level residuals (weight-averaged across a state's
-    race cells) for M3 and M4, k-nearest-neighbor weights on state
-    centroids, permutation p-value (two-sided). Also run on the White-only
-    residuals, the one group observed in all 51 states. A non-significant I
-    means the clustered-by-state inference is not undermined by spillover
-    between neighboring states."""
+    """Moran's I test for spatial correlation in model residuals.
+
+    Run on two residual series: the weighted mean residual per state
+    (M3 and M4) and the White cells only, the one group observed in all 51
+    states (M3, M4, M5). Neighbors are the K_NEIGHBORS nearest states. The
+    two-sided p-value comes from randomly reassigning residuals to states
+    N_PERM times. Significant correlation would mean clustering by state
+    alone understates the uncertainty; conley_standard_errors addresses
+    that case."""
     sub = association_sample(df)
     rng = np.random.default_rng(RANDOM_SEED)
     rows = []
@@ -227,6 +257,8 @@ def spatial_moran(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _cell_distance_km(states: pd.Series) -> np.ndarray:
+    """Great-circle distance in km between the centroids of every pair of
+    rows' states (zero for two rows in the same state)."""
     lat = np.radians(states.map(lambda s: STATE_CENTROID[s][0]).values)
     lon = np.radians(states.map(lambda s: STATE_CENTROID[s][1]).values)
     a = (np.sin((lat[:, None] - lat[None, :]) / 2) ** 2
@@ -235,12 +267,14 @@ def _cell_distance_km(states: pd.Series) -> np.ndarray:
 
 
 def conley_standard_errors(df: pd.DataFrame, cutoffs_km=(500, 1000, 1500)) -> pd.DataFrame:
-    """Conley (1999) spatial-HAC standard errors for the fertility
-    coefficient, on the whitened WLS model, Bartlett kernel
-    w_ij = max(0, 1 - d_ij / cutoff). Cells in the same state have
-    d = 0 and weight 1, so this nests clustering by state and additionally
-    allows residual correlation between nearby states -- the remedy for the
-    spatial autocorrelation found by spatial_moran()."""
+    """Conley (1999) spatial standard errors for the fertility coefficient
+    at several distance cutoffs, next to the usual state-clustered SE.
+
+    Two cells' residuals may be correlated with weight
+    max(0, 1 - distance / cutoff) (Bartlett kernel). Cells in the same
+    state are at distance 0 and get weight 1, so this includes clustering
+    by state and also allows correlation between nearby states. Computed
+    on the whitened WLS data; p-values use the normal approximation."""
     sub = association_sample(df)
     dist = _cell_distance_km(sub["state"])
     rows = []
@@ -256,6 +290,7 @@ def conley_standard_errors(df: pd.DataFrame, cutoffs_km=(500, 1000, 1500)) -> pd
                      "fertility_coef": m.params[TERM], "se": clustered.bse[TERM],
                      "p_value": clustered.pvalues[TERM]})
         for cutoff in cutoffs_km:
+            # Sandwich estimator: bread x (scores' K scores) x bread.
             K = np.clip(1 - dist / cutoff, 0, None)
             V = bread @ (scores.T @ K @ scores) @ bread * n / (n - p)
             se = np.sqrt(V[k, k])
@@ -269,9 +304,13 @@ def conley_standard_errors(df: pd.DataFrame, cutoffs_km=(500, 1000, 1500)) -> pd
 # --- 4. Leave-one-out --------------------------------------------------------
 
 def leave_one_out(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Refit M3, M4, M5 dropping one state at a time, and M3, M4 dropping
-    one race group at a time (M5 needs every group for within-state
-    contrasts but is still refit). Returns (detail, summary)."""
+    """Refit M3, M4 and M5 leaving out one state at a time, then one race
+    group at a time.
+
+    Returns (detail, summary): `detail` has the coefficient and p-value
+    for every refit; `summary` gives, per model and type of unit dropped,
+    the range of coefficients, the largest p-value, which unit produced
+    each, and how many refits lose significance at 0.05."""
     sub = association_sample(df)
     detail = []
     for label in ["M3", "M4", "M5"]:
@@ -302,9 +341,10 @@ def leave_one_out(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def figure_leave_one_state_out(detail: pd.DataFrame, out_path: str = "figures/phase3_leave_one_state_out.png"):
-    """Fertility coefficient after dropping each state, per model, against
-    the full-sample estimate -- shows at a glance whether any single state
-    drives the result."""
+    """Plot the fertility coefficient from each leave-one-state-out refit,
+    sorted, against the full-sample estimate (dashed line), one panel per
+    model. Red points are refits where p >= 0.05; the two extreme states
+    are labeled."""
     set_style()
     sub_full = association_sample(load_master())
     fig, axes = plt.subplots(1, 3, figsize=(11, 3.6), sharey=False)
@@ -330,6 +370,8 @@ def figure_leave_one_state_out(detail: pd.DataFrame, out_path: str = "figures/ph
 
 # --- 5. Shapley R^2 decomposition --------------------------------------------
 
+# Predictor groups for the Shapley decomposition (name -> formula term).
+# Region and race are treated as single groups, not separate dummies.
 PREDICTOR_GROUPS = {
     "teen_fertility_rate": "teen_fertility_rate",
     "poverty_rate": "poverty_rate",
@@ -340,20 +382,26 @@ PREDICTOR_GROUPS = {
 
 
 def shapley_r2(df: pd.DataFrame) -> pd.DataFrame:
-    """LMG / Shapley decomposition of M4's weighted R^2: each predictor
-    group's average marginal contribution to R^2 over all orderings. Shares
-    sum to the full-model R^2, so -- unlike attenuation percentages -- they
-    answer "how much of the explained variation is fertility vs. context
-    vs. race" without depending on entry order."""
+    """Shapley (LMG) decomposition of M4's weighted R^2.
+
+    Each predictor group's share is its average gain in R^2 when added to
+    the model, averaged over every possible order of adding the groups.
+    The shares sum to the full-model R^2 and, unlike the attenuation
+    percentages in the regression ladder, do not depend on the order in
+    which controls are added."""
     sub = association_sample(df)
     names = list(PREDICTOR_GROUPS)
     n = len(names)
+    # Fit every subset of predictor groups once (2^5 = 32 models). Subsets
+    # are stored as tuples in PREDICTOR_GROUPS order so lookups match.
     r2_cache = {(): 0.0}
     for size in range(1, n + 1):
         for subset in combinations(names, size):
             rhs = " + ".join(PREDICTOR_GROUPS[g] for g in subset)
             r2_cache[subset] = _wls(f"dropout_rate ~ {rhs}", sub).rsquared
 
+    # Shapley value of g: weighted average over subsets S not containing g
+    # of R^2(S + g) - R^2(S), with weight |S|! (n - |S| - 1)! / n!.
     rows = []
     for g in names:
         others = [x for x in names if x != g]

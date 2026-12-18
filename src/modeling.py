@@ -1,50 +1,54 @@
 """
-Machine learning and explainability (design_document.pdf sec. 10.4-10.5),
-framed as a predictive-disparity analysis rather than a prediction-accuracy
-showcase. The dataset (~200 state-race cells) does not support a strong
-predictive claim; it does support a careful look at (a) whether contextual
-socioeconomic variables add predictive value beyond teen fertility (H4),
-(b) whether a model's errors are systematically uneven across demographic
-groups (H5/RQ7), and (c) whether race carries predictive weight beyond the
-measured fertility/socioeconomic context.
+Phases 4-5: machine learning and explainability (design_document.pdf
+sec. 10.4-10.5).
+
+With about 200 state-race cells the data cannot support strong prediction
+claims, so the models are used to answer three narrower questions:
+  (a) Do socioeconomic variables improve prediction beyond teen fertility
+      alone? (H4)
+  (b) Are prediction errors systematically larger or biased for some race
+      groups? (H5 / RQ7)
+  (c) Does race add predictive information beyond the measured fertility
+      and socioeconomic variables?
 
 Feature sets, all fit on the same rows and the same folds:
 
   fertility_only : teen_fertility_rate                         (H4 reference)
   A (no race)    : teen_fertility_rate + poverty_rate + uninsured_rate +
-                   census_region. Race is NOT a feature -- the standard
-                   fairness setup: a model that never sees race, evaluated
-                   for whether its errors are still uneven across race.
-  B (with race)  : A + race_ethnicity. If race carries substantial SHAP
-                   weight here, that is evidence of a disparity not
-                   explained by the measured covariates.
+                   census_region. Race is not a feature, so we can check
+                   whether a model that never sees race still makes
+                   uneven errors across race groups.
+  B (with race)  : A + race_ethnicity. Large SHAP values for race here
+                   point to differences the measured covariates do not
+                   explain.
 
-Every model is trained under two weighting schemes, reported side by side:
-"inverse_variance" (sample_weight = 1/dropout_se^2, matching the Phase 3
-WLS) and "unweighted". The choice matters for the fairness question: under
-inverse-variance weights the American Indian/Alaska Native cells (large
-SEs) carry well under 1% of the total training weight, so a weighted model
-is effectively fit to the White, Asian and Black cells and its errors for
-AI/AN partly reflect that, not only the features. Reporting both separates
-"the features can't explain this group's dropout level" from "the loss
-function ignored this group".
+Each model is trained twice and both results are reported:
+"inverse_variance" (sample_weight = 1/dropout_se^2, as in the Phase 3
+WLS) and "unweighted". This matters for the fairness results. With
+inverse-variance weights, American Indian/Alaska Native cells (large SEs)
+get well under 1% of the total weight, so the model is fit almost entirely
+to the White, Asian and Black cells. Comparing both versions shows whether
+a group's errors come from the features or from the group having almost
+no weight in training.
 
-Evaluation is repeated grouped K-fold cross-validation: states (not rows)
-are randomly assigned to folds, repeated N_REPEATS times with different
-seeded assignments. Grouping by state prevents leakage (race rows in a
-state share every state-level covariate); repetition shows how much the
-metrics depend on one particular fold assignment, which at 51 states is a
-lot. Each row's out-of-fold prediction used for the fairness analysis is
-its mean across repeats.
+Evaluation uses repeated grouped K-fold cross-validation. Whole states,
+not single rows, are assigned to folds, because all race rows in a state
+share the same state-level covariates and would otherwise leak between
+training and test folds. The random fold assignment is repeated N_REPEATS
+times because, with only 51 states, results vary noticeably between
+assignments. For the fairness analysis, each row's out-of-fold prediction
+is averaged across repeats.
 
-Final models for interpretation (SHAP) are fit on the full sample --
-interpretation asks what relationships the fitted model uses, which the
-cross-validated metrics answer separately from how well it generalizes.
+SHAP models are fit on the full sample, since SHAP describes what the
+fitted model relies on; generalization is measured by the CV results.
 
-The sample is analysis.association_sample() -- identical to the Phase 3
-regressions. Excluded: Hispanic and Total (no CDC WONDER fertility value)
-and Pacific Islander (too sparse). The fairness analysis therefore cannot
-speak to Hispanic students; that is a scope limitation, not a finding.
+The sample is analysis.association_sample(), the same rows as the Phase 3
+regressions. Hispanic and Total (no fertility value) and Pacific Islander
+(too few states) are excluded, so the fairness results say nothing about
+Hispanic students.
+
+Run from the repository root after src/data_cleaning.py:
+    python3 src/modeling.py
 """
 
 import numpy as np
@@ -63,11 +67,13 @@ from analysis import association_sample, load_master, PRIMARY_RACES, SPARSE_RACE
 from plotting import RACE_PALETTE, set_style
 
 RANDOM_SEED = 42
-N_FOLDS = 5
-N_REPEATS = 20
+N_FOLDS = 5        # folds per CV repeat (about 10 states per fold)
+N_REPEATS = 20     # independent random fold assignments
 
 NUMERIC_FEATURES = ["teen_fertility_rate", "poverty_rate", "uninsured_rate"]
 
+# Which columns each feature set uses; region and race enter as one-hot
+# dummies (see _design_matrix).
 FEATURE_SETS = {
     "fertility_only": {"numeric": ["teen_fertility_rate"], "region": False, "race": False},
     "A_no_race": {"numeric": NUMERIC_FEATURES, "region": True, "race": False},
@@ -76,7 +82,10 @@ FEATURE_SETS = {
 
 WEIGHTINGS = ["inverse_variance", "unweighted"]
 
-# (model name, feature set, estimator factory)
+# Models to evaluate: (model name, feature set, function returning a new
+# unfitted estimator). The mean-only baseline ignores the features, so its
+# feature set does not matter. Random forests use min_samples_leaf=3 to
+# limit overfitting on this small sample.
 MODEL_SPECS = [
     ("baseline_mean", "A_no_race", lambda: DummyRegressor(strategy="mean")),
     ("linear", "fertility_only", lambda: LinearRegression()),
@@ -92,6 +101,8 @@ MODEL_SPECS = [
 
 
 def _design_matrix(sub: pd.DataFrame, feature_set: str) -> pd.DataFrame:
+    """Build the feature matrix for one feature set. Region and race are
+    one-hot encoded with the first category dropped as the reference."""
     spec = FEATURE_SETS[feature_set]
     X = sub[spec["numeric"]].reset_index(drop=True).copy()
     if spec["region"]:
@@ -104,8 +115,8 @@ def _design_matrix(sub: pd.DataFrame, feature_set: str) -> pd.DataFrame:
 
 
 def _grouped_folds(groups: np.ndarray, rng: np.random.Generator) -> list[np.ndarray]:
-    """Randomly assign each unique group (state) to one of N_FOLDS folds of
-    near-equal size; returns test indices per fold."""
+    """Randomly assign each state to one of N_FOLDS folds (as equal in size
+    as possible) and return the row indices of each fold's test set."""
     unique = rng.permutation(np.unique(groups))
     fold_of = {g: i % N_FOLDS for i, g in enumerate(unique)}
     assignment = np.array([fold_of[g] for g in groups])
@@ -113,13 +124,18 @@ def _grouped_folds(groups: np.ndarray, rng: np.random.Generator) -> list[np.ndar
 
 
 def _weights(sub: pd.DataFrame, weighting: str) -> np.ndarray:
+    """Training sample weights for the given weighting scheme."""
     return sub["weight"].values if weighting == "inverse_variance" else np.ones(len(sub))
 
 
 def repeated_grouped_cv(sub: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Returns (per-repeat metrics, mean out-of-fold predictions keyed by
-    (model, feature_set, weighting)). Every model/weighting sees the same
-    fold assignment within a repeat, so comparisons are paired."""
+    """Run repeated grouped cross-validation for every model, feature set
+    and weighting.
+
+    Within a repeat, all models use the same folds, so their results can
+    be compared repeat by repeat. Returns (per-repeat metrics table,
+    dict of out-of-fold predictions averaged over repeats, keyed by
+    (model, feature_set, weighting))."""
     y = sub["dropout_rate"].values
     groups = sub["fips"].values
     X_by_set = {fs: _design_matrix(sub, fs) for fs in FEATURE_SETS}
@@ -153,8 +169,8 @@ def repeated_grouped_cv(sub: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
 
 def model_comparison_table(per_repeat: pd.DataFrame) -> pd.DataFrame:
-    """Mean and SD across CV repeats -- the SD is the honest error bar on
-    each metric at this sample size."""
+    """Mean and standard deviation of each metric across CV repeats. The
+    SD shows how much a metric depends on the particular fold split."""
     agg = per_repeat.groupby(["weighting", "model", "feature_set"], sort=False).agg(
         MAE_mean=("MAE", "mean"), MAE_sd=("MAE", "std"),
         RMSE_mean=("RMSE", "mean"), RMSE_sd=("RMSE", "std"),
@@ -165,10 +181,12 @@ def model_comparison_table(per_repeat: pd.DataFrame) -> pd.DataFrame:
 
 
 def h4_test(per_repeat: pd.DataFrame) -> pd.DataFrame:
-    """H4: do fertility + socioeconomic features beat fertility alone?
-    Paired comparison across CV repeats (same folds within a repeat), per
-    learner and weighting. Reports the mean RMSE reduction, its SD, and the
-    share of repeats in which the fuller model wins."""
+    """H4: does adding poverty, uninsurance and region (feature set A)
+    predict better than fertility alone?
+
+    For each learner and weighting, compares the two feature sets repeat
+    by repeat (same folds). Reports the mean and SD of the RMSE reduction,
+    the share of repeats where A has lower RMSE, and the mean R^2 gain."""
     rows = []
     for wt in WEIGHTINGS:
         for name in ["linear", "random_forest"]:
@@ -187,11 +205,14 @@ def h4_test(per_repeat: pd.DataFrame) -> pd.DataFrame:
 
 
 def fairness_report(sub: pd.DataFrame, oof_predictions: np.ndarray, model_label: str) -> pd.DataFrame:
-    """Per-race out-of-fold error. A group whose mean residual is
-    systematically nonzero is one the model over- (negative) or under-
-    (positive) predicts -- the disparity RQ7 asks about. The 95% CI on the
-    mean residual is a state-level cluster bootstrap, since cells within a
-    group are not independent draws."""
+    """Out-of-fold prediction error by race group (RQ7).
+
+    Residual = actual - predicted, so a positive mean residual means the
+    model under-predicts dropout for that group and a negative one means it
+    over-predicts. The 95% CI for the mean residual comes from resampling
+    states (2,000 draws), since cells are not independent. `systematic_bias`
+    is True when the CI excludes zero; `reliable_n` marks groups with at
+    least 15 cells. A Kruskal-Wallis test compares residuals across groups."""
     residuals = sub["dropout_rate"].values - oof_predictions
     report = pd.DataFrame({"race_ethnicity": sub["race_ethnicity"].values,
                            "fips": sub["fips"].values, "residual": residuals})
@@ -222,10 +243,10 @@ def fairness_report(sub: pd.DataFrame, oof_predictions: np.ndarray, model_label:
 
 
 def shap_analysis(sub: pd.DataFrame, feature_set: str, out_path: str, title: str) -> pd.Series:
-    """Fit on the full sample (inverse-variance weighted, consistent with
-    the Phase 3 regressions) for interpretation. Saves a SHAP beeswarm and
-    returns mean |SHAP| per feature, with one-hot race/region columns summed
-    back to their parent variable."""
+    """Fit a random forest on the full sample (inverse-variance weights, as
+    in Phase 3), save a SHAP beeswarm plot to `out_path`, and return the
+    mean |SHAP| per feature. One-hot region and race columns are summed
+    back into one value per original variable."""
     set_style()
     X = _design_matrix(sub, feature_set)
     rf = RandomForestRegressor(n_estimators=500, random_state=RANDOM_SEED, min_samples_leaf=3, n_jobs=-1)
@@ -242,6 +263,7 @@ def shap_analysis(sub: pd.DataFrame, feature_set: str, out_path: str, title: str
     mean_abs = pd.Series(np.abs(shap_values).mean(axis=0), index=X.columns)
 
     def _parent(col: str) -> str:
+        """Map a one-hot column name back to its original variable."""
         if col.startswith("census_region_"):
             return "census_region"
         if col.startswith("race_"):
@@ -251,6 +273,8 @@ def shap_analysis(sub: pd.DataFrame, feature_set: str, out_path: str, title: str
     return mean_abs.groupby(_parent).sum().sort_values(ascending=False)
 
 
+# Models shown in the fairness figure:
+# (model label in the fairness report, legend text, marker, color).
 FAIRNESS_FIGURE_SERIES = [
     ("random_forest / A_no_race / inverse_variance", "RF, race excluded, inverse-variance weights", "o", "#222222"),
     ("random_forest / A_no_race / unweighted", "RF, race excluded, unweighted", "o", "#999999"),
@@ -260,11 +284,11 @@ FAIRNESS_FIGURE_SERIES = [
 
 
 def figure_fairness_errors(fairness: pd.DataFrame, out_path: str = "figures/phase5_fairness_errors.png"):
-    """Mean out-of-fold residual by race (cluster-bootstrap 95% CI).
-    Positive = under-prediction. Circles: race-blind random forest; squares:
-    race-aware linear model; dark vs light: training weights. Shows whether
-    a race-blind model is systematically biased for a group, whether that
-    depends on the training weights, and whether a race term removes it."""
+    """Mean out-of-fold residual by race group with 95% CIs (positive =
+    under-predicted). Circles: random forest without race; squares: linear
+    model with race. Dark: inverse-variance weights; light: unweighted.
+    Shows whether a model that does not see race is biased for a group,
+    whether that depends on the weights, and whether adding race removes it."""
     set_style()
     ref = fairness[fairness["model"] == FAIRNESS_FIGURE_SERIES[0][0]]
     races = list(ref.sort_values("mean_residual")["race_ethnicity"])
@@ -295,6 +319,7 @@ if __name__ == "__main__":
     print(f"Excluded: Hispanic, Total (no fertility value); {', '.join(SPARSE_RACES)} (insufficient N)")
     print(f"Repeated grouped CV: {N_REPEATS} x {N_FOLDS}-fold by state, seed {RANDOM_SEED}")
 
+    # Phase 4: cross-validated model comparison and H4
     per_repeat, oof = repeated_grouped_cv(sub)
     comparison = model_comparison_table(per_repeat)
     comparison.to_csv("results/phase4_model_comparison.csv", index=False)
@@ -306,6 +331,7 @@ if __name__ == "__main__":
     print("\nH4 -- value of socioeconomic features beyond fertility:")
     print(h4.round(3).to_string(index=False))
 
+    # Phase 5: group-wise errors (fairness) and SHAP
     fairness = pd.concat([
         fairness_report(sub, oof[(m, fs, wt)], f"{m} / {fs} / {wt}")
         for m, fs in [("random_forest", "A_no_race"), ("linear", "A_no_race"),

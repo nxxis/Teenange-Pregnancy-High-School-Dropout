@@ -1,26 +1,32 @@
 """
-Phase 1-3 analysis (design_document.pdf section 10.1-10.3):
+Phases 1-3 of the analysis (design_document.pdf sections 10.1-10.3):
+data quality and descriptive statistics, racial disparities and maps, and
+the association between teen fertility and status dropout.
 
-  - One analytic sample (association_sample) feeds every Phase 3 table,
-    figure, and the Phase 4-5 models; variants are labeled sensitivity checks.
+Sample rules:
+  - Disparity analysis (RQ2) covers all groups, including Hispanic, since
+    NCES reports a Hispanic dropout rate.
+  - The association analysis (RQ3 onward) excludes Hispanic and Total,
+    because CDC WONDER provides no fertility rate for either.
+  - Pacific Islander has usable fertility and dropout data in only 7 of 51
+    states (4 if unreliable dropout estimates are dropped). It is shown
+    descriptively and in one sensitivity check, but left out of the main
+    regression sample.
+  - All association results use the same rows, from association_sample().
+    Any other sample is reported as a labeled sensitivity check.
 
-  - RQ2 (dropout trends/disparities by race) includes Hispanic -- NCES
-    Table 219.85b reports a Hispanic dropout rate.
-  - RQ3 onward (association with teen_fertility_rate) EXCLUDES Hispanic
-    and Total -- CDC WONDER produces no fertility value for either.
-  - Pacific Islander is reported descriptively only (4 of 51 states have
-    usable fertility+dropout data for this group) -- excluded from the
-    primary regression sample, included in a labeled sensitivity check.
-  - census_region carries the geographic comparison (RQ4). State fixed
-    effects can't sit alongside the state-level covariates (collinear), but
-    are used in one ladder model (M5) to estimate the association within
-    states, across race groups -- see decisions_log.md #11.
-  - The dataset is a single 2017-2021 cross-section, not a repeated-period
-    panel -- there is no year-over-year trend to plot. This is a real
-    scope limitation, stated here rather than glossed over.
-  - Regressions are WLS weighted by 1/dropout_se^2 with state-clustered
-    SEs; unweighted OLS and random-effects meta-regression weights are
-    reported as robustness checks.
+Modeling choices:
+  - Regressions are weighted least squares (WLS) with weights
+    1/dropout_se^2, so precisely measured cells count more, and standard
+    errors are clustered by state.
+  - Census region is the geographic control (RQ4). State fixed effects are
+    used only in model M5, which compares race groups within the same state.
+  - Unweighted OLS and random-effects weights are robustness checks.
+  - The data are one 2017-2021 cross-section, so there are no
+    year-over-year trends to estimate.
+
+Run from the repository root after src/data_cleaning.py:
+    python3 src/analysis.py
 """
 
 import os
@@ -44,26 +50,30 @@ from plotting import RACE_PALETTE, set_style
 
 MASTER_CSV = "data/processed/master_analytical_dataset.csv"
 
-# Groups with a usable CDC WONDER fertility rate at all (excludes Hispanic
-# and Total, which never have one).
+# Groups that can have a CDC WONDER fertility rate (Hispanic and Total
+# never do).
 FERTILITY_ELIGIBLE_RACES = [
     "White", "Black", "American Indian/Alaska Native", "Asian",
     "Pacific Islander", "Two or more races",
 ]
-# The three primary comparison groups for the analysis and writeup.
+# The three groups the paper focuses on.
 FOCAL_RACES = ["White", "Black", "Hispanic"]
-# Excluded from the primary regression sample for insufficient N;
-# still reported descriptively.
+# Too few states with data for the main regressions; reported
+# descriptively and in a sensitivity check only.
 SPARSE_RACES = ["Pacific Islander"]
 
 
 def load_master() -> pd.DataFrame:
+    """Load the merged dataset written by data_cleaning.py."""
     return pd.read_csv(MASTER_CSV)
 
 
 # --- Phase 1: Data Quality and Descriptive Analysis ----------------------
 
 def phase1_data_quality(df: pd.DataFrame) -> pd.DataFrame:
+    """Data-quality report as a (metric, value, note) table: row and state
+    counts, how many cells carry each quality flag, the size of the
+    analytic sample, and a units check on the two main rates."""
     rows = []
 
     rows.append(("n_rows_total", len(df), ""))
@@ -90,10 +100,9 @@ def phase1_data_quality(df: pd.DataFrame) -> pd.DataFrame:
                  f"{(primary['dropout_quality_flag'] != 'reliable').sum()} unreliable-but-retained "
                  "dropout cells (down-weighted) -- the N for every RQ3+ analysis"))
 
-    # Unit sanity check (design doc sec. 10.1 pt. 4): dropout_rate is a
-    # percent (roughly 0-40), teen_fertility_rate is per 1,000 (roughly
-    # 0-400). If these ranges were ever swapped or rescaled upstream, this
-    # catches it immediately rather than silently propagating.
+    # Units check (design doc sec. 10.1 pt. 4): dropout_rate is a percent
+    # and teen_fertility_rate is per 1,000. The asserts stop the run if an
+    # upstream change ever swaps or rescales them.
     dr = df["dropout_rate"].dropna()
     fr = df["teen_fertility_rate"].dropna()
     rows.append(("dropout_rate_range", f"{dr.min():.2f} to {dr.max():.2f}",
@@ -136,9 +145,10 @@ def phase1_summary_stats(df: pd.DataFrame) -> pd.DataFrame:
 # --- Phase 2: Trend and Disparity Analysis --------------------------------
 
 def phase2_disparity_gaps(df: pd.DataFrame) -> pd.DataFrame:
-    """RQ4/RQ2, design doc sec. 10.2 pt. 4: absolute and relative racial
-    gaps. Uses dropout_rate only (available for all groups incl. Hispanic),
-    computed per state against the White rate in that same state."""
+    """Black-White and Hispanic-White dropout gaps in each state (RQ2,
+    design doc sec. 10.2 pt. 4), as a difference in percentage points and
+    as a ratio. Each group is compared with White students in the same
+    state. Uses dropout_rate only, which exists for every group."""
     pivot = df.pivot(index="state", columns="race_ethnicity", values="dropout_rate")
     records = []
     for race in ["Black", "Hispanic"]:
@@ -157,9 +167,9 @@ def phase2_disparity_gaps(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def phase2_state_rankings(df: pd.DataFrame, race: str, metric: str, n: int = 5) -> pd.DataFrame:
-    """Highest/lowest n states for a given race and metric, excluding
-    non-reliable rows so the ranking isn't driven by suppressed/unreliable
-    estimates (design doc sec. 10.2 pt. 3)."""
+    """The n lowest and n highest states for one race group and metric
+    (design doc sec. 10.2 pt. 3). Only cells flagged reliable are ranked,
+    so an imprecise estimate cannot land at the top or bottom by chance."""
     quality_col = "dropout_quality_flag" if metric == "dropout_rate" else "natality_quality_flag"
     sub = df[(df["race_ethnicity"] == race) & (df[quality_col] == "reliable")]
     sub = sub[["state", metric]].dropna().sort_values(metric)
@@ -171,23 +181,33 @@ def phase2_state_rankings(df: pd.DataFrame, race: str, metric: str, n: int = 5) 
 
 # --- Phase 3: Association Analysis ----------------------------------------
 #
-# Every Phase 3 table, figure, and the Phase 4-5 models draw on ONE analytic
-# sample, built by association_sample(): fertility-eligible races minus
-# SPARSE_RACES, any row with a non-suppressed dropout_rate (reliable or
-# unreliable -- unreliable rows are retained and down-weighted, matching
-# NCES's own guidance to report them with a caution flag) and a reliable
-# 5-year fertility aggregate. The reliable-only and with-Pacific-Islander
-# variants are run as labeled sensitivity checks, never as a silently
-# different "main" sample.
+# Every Phase 3 table and figure, and the Phase 4-5 models, use the sample
+# from association_sample(). The reliable-only and with-Pacific-Islander
+# versions appear only as labeled sensitivity checks.
 
 PRIMARY_RACES = [r for r in FERTILITY_ELIGIBLE_RACES if r not in SPARSE_RACES]
 
+# Model formulas (patsy syntax). MULTIVARIABLE_FORMULA is the primary
+# model, M3 in the regression ladder.
 COVARIATES = "poverty_rate + uninsured_rate"
 MULTIVARIABLE_FORMULA = f"dropout_rate ~ teen_fertility_rate + {COVARIATES} + C(census_region)"
 
 
 def association_sample(df: pd.DataFrame, include_sparse: bool = False,
                        reliable_only: bool = False) -> pd.DataFrame:
+    """Return the analytic sample used for every RQ3+ analysis and the ML.
+
+    Rows: state x race cells for PRIMARY_RACES that have a dropout rate,
+    its SE, a fertility rate, and both covariates. Dropout cells NCES flags
+    as unreliable (CV 30-50%) are kept, as NCES itself publishes them with
+    a caution flag; their large SEs give them small weights. Suppressed
+    cells are already NaN and drop out here.
+
+    include_sparse=True adds Pacific Islander; reliable_only=True drops the
+    unreliable dropout cells. Both are for sensitivity checks only.
+
+    Adds a `weight` column equal to 1/dropout_se^2 (inverse variance).
+    """
     races = FERTILITY_ELIGIBLE_RACES if include_sparse else PRIMARY_RACES
     cols = ["fips", "state", "race_ethnicity", "dropout_rate", "dropout_se",
             "dropout_quality_flag", "teen_fertility_rate", "poverty_rate",
@@ -201,15 +221,18 @@ def association_sample(df: pd.DataFrame, include_sparse: bool = False,
 
 
 def phase3_correlation(df: pd.DataFrame) -> pd.DataFrame:
-    """Pearson + Spearman correlations (design doc sec. 10.3 pts. 1-2), on
-    the primary sample, the reliable-only sensitivity sample, and within
-    each race group separately. The within-race rows matter: a pooled
-    correlation across race groups partly reflects between-group
-    differences (e.g. AI/AN high on both measures, Asian low on both), so
-    the paper needs to show the association also holds *within* groups."""
+    """Pearson and Spearman correlations between fertility and dropout
+    (design doc sec. 10.3 pts. 1-2) for the pooled sample, the reliable-only
+    sample, and each race group separately.
+
+    The per-group rows are needed because the pooled correlation partly
+    reflects differences between groups (e.g. AI/AN cells are high on both
+    measures and Asian cells low on both). The per-group values show
+    whether the association also holds within groups."""
     rows = []
 
     def _corr(sub, sample, group):
+        """Append one row of correlation results for `sub` to `rows`."""
         pr, pp = stats.pearsonr(sub["teen_fertility_rate"], sub["dropout_rate"])
         sr, sp = stats.spearmanr(sub["teen_fertility_rate"], sub["dropout_rate"])
         rows.append({"sample": sample, "group": group, "n": len(sub),
@@ -224,10 +247,13 @@ def phase3_correlation(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _fit_wls(formula: str, sub: pd.DataFrame, weights=None):
-    """WLS with standard errors clustered by state (design doc sec. 10.3 pt.
-    6). Clustering is used for every reported model, not just one variant:
-    each state contributes up to 5 race rows sharing the same state-level
-    covariates, so row-independent SEs would overstate precision."""
+    """Fit WLS with standard errors clustered by state (design doc sec.
+    10.3 pt. 6). Uses the sample's inverse-variance `weight` column unless
+    `weights` is given.
+
+    Clustering is needed because each state contributes up to five race
+    rows that share the same state-level covariates, so the rows are not
+    independent and ordinary SEs would be too small."""
     w = sub["weight"] if weights is None else weights
     return smf.wls(formula, data=sub, weights=w).fit(
         cov_type="cluster", cov_kwds={"groups": sub["fips"]}
@@ -235,24 +261,30 @@ def _fit_wls(formula: str, sub: pd.DataFrame, weights=None):
 
 
 def whitened_influence(model) -> OLSInfluence:
-    """Influence statistics for a WLS fit. statsmodels' OLSInfluence applied
-    directly to a WLS result uses the raw residuals and the unweighted
-    design matrix but the *weighted* residual variance, so its Cook's
-    distances and studentized residuals are on mismatched scales (this
-    previously made every Cook's distance look tiny). Refitting the
-    equivalent OLS on the whitened data (sqrt(w)*y on sqrt(w)*X) gives the
-    correct WLS influence measures."""
+    """Influence statistics (Cook's distance, studentized residuals) for a
+    WLS fit.
+
+    Do not pass a WLS result straight to statsmodels' OLSInfluence: it
+    combines raw residuals and the unweighted design matrix with the
+    weighted residual variance, which puts Cook's distances on the wrong
+    scale. WLS is equivalent to OLS on "whitened" data (y and X each
+    multiplied by sqrt(weight)), so fitting that OLS gives the correct
+    WLS influence measures."""
     return OLSInfluence(sm.OLS(model.model.wendog, model.model.wexog).fit())
 
 
 def random_effects_tau2(y: np.ndarray, X: np.ndarray, se: np.ndarray) -> float:
-    """REML estimate of the between-cell variance tau^2 in a random-effects
-    meta-regression y_i ~ N(X_i b, se_i^2 + tau^2). Each state-race dropout
-    rate is an estimate with a known sampling SE; tau^2 is the residual
-    heterogeneity the covariates don't explain. Weighting by
-    1/(se^2 + tau^2) instead of 1/se^2 stops a few very precisely measured
-    cells (large White populations) from dominating the fit."""
+    """REML estimate of tau^2 in the random-effects meta-regression
+    y_i ~ N(X_i b, se_i^2 + tau^2).
+
+    Each dropout rate is an estimate with a known sampling SE (se_i).
+    tau^2 is the extra variation between cells that the covariates do not
+    explain. Weighting by 1/(se^2 + tau^2) instead of 1/se^2 keeps a few
+    very precise cells (large White populations) from dominating the fit.
+    """
     def neg_reml(log_tau2):
+        # Negative REML log-likelihood (up to a constant). Optimizing over
+        # log(tau^2) keeps tau^2 positive.
         v = se ** 2 + np.exp(log_tau2)
         w = 1.0 / v
         xtwx = X.T @ (X * w[:, None])
@@ -261,11 +293,14 @@ def random_effects_tau2(y: np.ndarray, X: np.ndarray, se: np.ndarray) -> float:
         _, logdet = np.linalg.slogdet(xtwx)
         return 0.5 * (np.sum(np.log(v)) + logdet + np.sum(w * r ** 2))
 
+    # Bounds correspond to tau^2 between about 6e-6 and 400 (squared pp).
     res = optimize.minimize_scalar(neg_reml, bounds=(-12, 6), method="bounded")
     return float(np.exp(res.x))
 
 
 def _coef_row(model, label: str, spec: str, term: str = "teen_fertility_rate") -> dict:
+    """One results-table row for `term` (by default the fertility
+    coefficient): estimate, SE, 95% CI, p-value, n and R^2."""
     lo, hi = model.conf_int().loc[term]
     return {
         "model": label, "specification": spec, "n": int(model.nobs),
@@ -276,10 +311,11 @@ def _coef_row(model, label: str, spec: str, term: str = "teen_fertility_rate") -
 
 
 def phase3_regression_ladder(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """The paper's main association table (RQ3, RQ5/H3): the fertility
-    coefficient as controls are added step by step. All WLS (1/dropout_se^2),
-    SEs clustered by state. Coefficient = percentage-point change in status
-    dropout rate per 1 additional birth per 1,000 females aged 15-19.
+    """Main association table (RQ3, RQ5/H3): the fertility coefficient as
+    controls are added one step at a time. All models are WLS with weights
+    1/dropout_se^2 and state-clustered SEs. The coefficient is the change
+    in status dropout rate (percentage points) per one additional birth per
+    1,000 females aged 15-19.
 
       M1  fertility only                         (bivariate, RQ3)
       M2  + child poverty, child uninsured rate  (RQ5 / H3: attenuation)
@@ -293,6 +329,9 @@ def phase3_regression_ladder(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
                                                   state-level covariates drop
                                                   out because they're collinear
                                                   with state FE)
+
+    Returns the coefficient table (with % change relative to M1) and the
+    fitted models keyed by label.
     """
     sub = association_sample(df)
     specs = [
@@ -316,15 +355,19 @@ def phase3_regression_ladder(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
 
 def phase3_robustness(df: pd.DataFrame) -> pd.DataFrame:
-    """Sensitivity of the fertility coefficient (design doc sec. 10.3 pt. 7)
-    for the primary (M3) and race-adjusted (M4) specifications."""
+    """How much the fertility coefficient in M3 and M4 changes under
+    alternative choices (design doc sec. 10.3 pt. 7): no weights, a
+    different sample, dropping influential cells, random-effects weights,
+    and a log-scale outcome. One row per model x variant."""
     primary = association_sample(df)
     rows = []
     for label, formula in [("M3", MULTIVARIABLE_FORMULA),
                            ("M4", MULTIVARIABLE_FORMULA + " + C(race_ethnicity)")]:
+        # Reference: the specification reported in the main table.
         base = _fit_wls(formula, primary)
         rows.append(_coef_row(base, label, "primary: WLS 1/se^2, clustered SE"))
 
+        # Alternative weighting and samples.
         ols = smf.ols(formula, data=primary).fit(cov_type="cluster", cov_kwds={"groups": primary["fips"]})
         rows.append(_coef_row(ols, label, "unweighted OLS"))
 
@@ -334,12 +377,14 @@ def phase3_robustness(df: pd.DataFrame) -> pd.DataFrame:
         sparse = association_sample(df, include_sparse=True)
         rows.append(_coef_row(_fit_wls(formula, sparse), label, "incl. Pacific Islander"))
 
+        # Drop cells with Cook's distance above the usual 4/n cutoff.
         cooks = whitened_influence(smf.wls(formula, data=primary, weights=primary["weight"]).fit()).cooks_distance[0]
         keep = primary[cooks <= 4 / len(primary)]
         r = _coef_row(_fit_wls(formula, keep), label,
                       f"excl. {len(primary) - len(keep)} influential cells (Cook's D > 4/n)")
         rows.append(r)
 
+        # Random-effects weights 1/(se^2 + tau^2); see random_effects_tau2.
         y = primary["dropout_rate"].values
         X = smf.wls(formula, data=primary, weights=primary["weight"]).fit().model.exog
         tau2 = random_effects_tau2(y, X, primary["dropout_se"].values)
@@ -347,12 +392,15 @@ def phase3_robustness(df: pd.DataFrame) -> pd.DataFrame:
         rows.append(_coef_row(_fit_wls(formula, primary, weights=re_w), label,
                               f"random-effects meta-regression weights 1/(se^2+tau^2), tau^2={tau2:.2f}"))
 
+        # Log outcome: the coefficient approximates a proportional change.
         log_m = _fit_wls(formula.replace("dropout_rate ~", "np.log(dropout_rate) ~"), primary)
         rows.append(_coef_row(log_m, label, "log(dropout_rate) outcome (coef ~ proportional change)"))
     return pd.DataFrame(rows)
 
 
 def _slope_table(model, group_col: str, groups: list[str]) -> pd.DataFrame:
+    """Read each group's fertility slope, SE, CI and p-value from a model
+    fitted with a `C(group_col):teen_fertility_rate` interaction."""
     rows = []
     for g in groups:
         term = f"C({group_col})[{g}]:teen_fertility_rate"
@@ -364,8 +412,11 @@ def _slope_table(model, group_col: str, groups: list[str]) -> pd.DataFrame:
 
 
 def _equal_slopes_test(model, group_col: str, groups: list[str]) -> dict:
-    """Joint Wald test that every group's fertility slope equals the first
-    group's (H0: no heterogeneity in the association across groups)."""
+    """Joint Wald F-test that all groups share the same fertility slope.
+
+    Builds a restriction matrix R with one row per group after the first;
+    each row tests slope_g - slope_first = 0. Uses the model's clustered
+    covariance matrix."""
     names = list(model.params.index)
     terms = [f"C({group_col})[{g}]:teen_fertility_rate" for g in groups]
     R = np.zeros((len(terms) - 1, len(names)))
@@ -379,10 +430,12 @@ def _equal_slopes_test(model, group_col: str, groups: list[str]) -> dict:
 
 
 def phase3_heterogeneity(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """RQ4 / H2: does the fertility-dropout association differ by
-    race/ethnicity or by region? Fits group-specific fertility slopes
-    (each slope read directly off the model) with the other M4 controls,
-    then tests equality of slopes jointly."""
+    """RQ4 / H2: does the fertility-dropout association differ by race or
+    by region?
+
+    Fits one model with a separate fertility slope for each race group and
+    one with a separate slope for each region, each keeping the other M4
+    controls. Returns (slopes table, equal-slopes test table)."""
     sub = association_sample(df)
     regions = sorted(sub["census_region"].unique())
 
@@ -411,10 +464,9 @@ def phase3_heterogeneity(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 
 def phase3_vif(df: pd.DataFrame) -> pd.DataFrame:
-    """Multicollinearity check for the primary model's predictors (design
-    doc sec. 7.3/11). VIF > 5 flags a predictor whose SE is inflated by
-    collinearity; below that, coefficients can be read without a
-    collinearity caveat."""
+    """Variance inflation factors for the primary model's predictors
+    (design doc sec. 7.3/11). A VIF above 5 means a predictor's SE is
+    noticeably inflated by its correlation with the other predictors."""
     sub = association_sample(df)
     design = dmatrix(
         f"teen_fertility_rate + {COVARIATES} + C(census_region)",
@@ -428,19 +480,22 @@ def phase3_vif(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _fit_primary_wls(df: pd.DataFrame):
-    """The primary (M3) WLS model without clustering, for diagnostics --
-    residual diagnostics don't depend on the SE estimator."""
+    """Fit the primary model (M3) as plain WLS, without clustered SEs.
+    Used for residual diagnostics, which do not depend on how SEs are
+    computed. Returns (model, sample)."""
     sub = association_sample(df)
     model = smf.wls(MULTIVARIABLE_FORMULA, data=sub, weights=sub["weight"]).fit()
     return model, sub
 
 
 def phase3_diagnostic_tests(df: pd.DataFrame) -> pd.DataFrame:
-    """Formal residual diagnostics for the primary WLS model, all on the
-    *weighted* (whitened) scale -- the scale the model's assumptions are
-    stated on. Testing raw residuals of a WLS fit for heteroscedasticity
-    just rediscovers the unequal sampling variance the weights already
-    model (raw-residual Breusch-Pagan p = 0.04 vs. weighted p ~ 0.6)."""
+    """Shapiro-Wilk (normality) and Breusch-Pagan (constant variance)
+    tests on the primary WLS model's residuals.
+
+    Both use weighted residuals, since that is the scale on which a WLS
+    model's assumptions apply. Raw residuals of a WLS fit have unequal
+    variance by design (that is what the weights account for), so testing
+    them would flag a problem the model already handles."""
     model, _ = _fit_primary_wls(df)
     resid_std = whitened_influence(model).resid_studentized_internal
 
@@ -461,27 +516,19 @@ def figure_distributions_by_race(
     df: pd.DataFrame,
     out_path: str = "figures/phase1_distributions_by_race.png",
 ):
-    """Distributions of the four core analytical variables (design doc sec.
-    10.1: distributions, extreme values) -- phase1_summary_stats already
-    reports these as numbers; this is the same information as a picture,
-    which is what actually shows skew, spread, and outliers at a glance.
+    """Box plots of the four core variables (design doc sec. 10.1), the
+    visual counterpart of phase1_summary_stats.
 
-    dropout_rate and teen_fertility_rate are genuinely race-specific, so
-    they're shown as one box per race. poverty_rate and uninsured_rate are
-    NOT race-specific: they're state-level ACS estimates, merged onto every
-    race row within a state (verified -- e.g. every California row has the
-    identical poverty_rate regardless of race_ethnicity). Faceting those by
-    race would draw 7 visually distinct boxes that are mathematically
-    identical by construction, which reads as a (false) finding of no
-    racial gap in poverty. They're plotted once instead, over the 51
-    state-level values.
+    Top row: dropout_rate and teen_fertility_rate, one box per race group.
+    Bottom row: poverty_rate and uninsured_rate, one box over the 51
+    states. These two are state-level ACS values copied onto every race row
+    in a state, so splitting them by race would draw identical boxes and
+    wrongly suggest there is no racial gap in poverty.
 
-    Total is excluded from the by-race panels -- it's the all-races
-    aggregate row (used standalone for the dropout-rate map), not a
-    comparison group. A race with zero non-null values for a given
-    variable (e.g. Hispanic and teen_fertility_rate -- CDC WONDER has no
-    Hispanic fertility rate at all) is simply omitted from that panel
-    rather than plotted as an empty box."""
+    The Total row is left out of the by-race panels because it is the
+    all-groups aggregate, not a comparison group. A group with no values
+    for a variable (e.g. Hispanic for fertility) is omitted from that panel.
+    """
     set_style()
     race_order = [
         "White", "Black", "Hispanic", "American Indian/Alaska Native",
@@ -539,21 +586,15 @@ def figure_distributions_by_race(
 
 
 def figure_regression_diagnostics(df: pd.DataFrame, out_path: str = "figures/phase3_regression_diagnostics.png"):
-    """Residual diagnostics for the primary multivariable WLS model (design
-    doc sec. 10.3: regression diagnostics) -- checks the assumptions the
-    Findings section's regression results depend on, rather than just
-    reporting p-values and trusting them. Studentized residuals throughout,
-    since the model itself is weighted (1/dropout_se^2).
+    """Residual plots for the primary WLS model (design doc sec. 10.3),
+    using studentized residuals on the weighted scale.
 
-    Left panel (residuals vs. fitted): checks linearity and
-    homoscedasticity -- a random scatter around zero with no funnel shape
-    or curve is what "the model's assumptions are reasonable" looks like.
-    Right panel (Normal Q-Q): checks whether residuals are approximately
-    normal -- points following the diagonal support the CIs/p-values
-    reported for this model; systematic curvature would not.
+    Left, residuals vs. fitted values: checks linearity and constant
+    variance. A patternless band around zero (no curve, no funnel) is the
+    expected result. Right, normal Q-Q plot: points near the diagonal mean
+    the residuals are close to normal.
 
-    See phase3_diagnostic_tests for the formal Shapiro-Wilk and
-    Breusch-Pagan tests backing up what these plots show visually."""
+    phase3_diagnostic_tests gives the matching formal tests."""
     set_style()
     model, _ = _fit_primary_wls(df)
     influence = whitened_influence(model)
@@ -586,12 +627,13 @@ def figure_regression_diagnostics(df: pd.DataFrame, out_path: str = "figures/pha
 
 
 def figure_correlation_scatter(df: pd.DataFrame, out_path: str = "figures/phase3_fertility_dropout_scatter.png"):
-    """The paper's likely Figure 1: the core RQ3 relationship on the primary
-    analytic sample (same rows as the regressions). Filled markers are
-    reliable NCES estimates, hollow markers are retained-but-unreliable ones
-    (CV 30-50%). Thin lines are within-race fits, the dashed line the
-    pooled fit -- so the reader sees the association holds within groups,
-    not only across them."""
+    """Scatter plot of dropout rate against teen fertility rate for the
+    analytic sample (the main RQ3 figure).
+
+    Filled markers are reliable NCES estimates; hollow markers are cells
+    NCES flags as unreliable (CV 30-50%). Thin colored lines are simple
+    fits within each race group and the dashed black line is the pooled
+    fit, so within-group and overall trends can be compared."""
     set_style()
     sub = association_sample(df)
     r, p = stats.pearsonr(sub["dropout_rate"], sub["teen_fertility_rate"])
@@ -629,9 +671,9 @@ def figure_correlation_scatter(df: pd.DataFrame, out_path: str = "figures/phase3
 
 def figure_heterogeneity_slopes(slopes: pd.DataFrame, tests: pd.DataFrame,
                                 out_path: str = "figures/phase3_slopes_by_group.png"):
-    """RQ4 coefficient plot: group-specific fertility slopes with 95% CIs
-    (state-clustered), race panel and region panel, each annotated with
-    the joint equal-slopes test."""
+    """Coefficient plot for RQ4: the fertility slope for each race group
+    (left) and each region (right) with state-clustered 95% CIs. Each panel
+    title gives the equal-slopes F-test from phase3_heterogeneity."""
     set_style()
     fig, axes = plt.subplots(1, 2, figsize=(11, 3.8), sharex=True)
     for ax, group_col, title in [(axes[0], "race_ethnicity", "By race/ethnicity"),
@@ -655,14 +697,16 @@ def figure_heterogeneity_slopes(slopes: pd.DataFrame, tests: pd.DataFrame,
 
 
 def figure_disparity_gaps(gaps: pd.DataFrame, out_path: str = "figures/phase2_disparity_gaps.png"):
-    """State-by-state distribution of the Black-White and Hispanic-White
-    dropout-rate gap, as a strip plot with the median marked -- shows both
-    the typical gap and how much it varies across states."""
+    """Strip plot of the Black-White and Hispanic-White dropout gap, one
+    point per state, with the median as a horizontal bar. Shows the
+    typical gap and how much it varies between states."""
     set_style()
     fig, ax = plt.subplots(figsize=(6.5, 4))
     comparisons = ["Black vs White", "Hispanic vs White"]
     colors = [RACE_PALETTE["Black"], RACE_PALETTE["Hispanic"]]
 
+    # Horizontal jitter so overlapping points stay visible; seeded so the
+    # figure is identical on every run.
     rng = np.random.default_rng(42)
     for i, (comp, color) in enumerate(zip(comparisons, colors)):
         vals = gaps[gaps["comparison"] == comp]["dropout_rate_gap_pp"].dropna()
@@ -681,9 +725,12 @@ def figure_disparity_gaps(gaps: pd.DataFrame, out_path: str = "figures/phase2_di
 
 def figure_state_map(df: pd.DataFrame, value_col: str, race: str, title: str,
                       colorbar_title: str, out_path: str, color_scale: str = "Reds"):
-    """State choropleth map, design doc sec. 10.2 pt. 5: only built because
-    the geographic measure and period ARE directly comparable here -- one
-    2017-2021 value per state, same source and definition throughout."""
+    """Choropleth map of `value_col` for one race group (design doc sec.
+    10.2 pt. 5). Maps are appropriate here because every state has one
+    value for the same period, from the same source and definition.
+
+    Saves a static PNG to `out_path` and an interactive HTML version next
+    to it, and returns the HTML path."""
     sub = df[df["race_ethnicity"] == race][["state", value_col]].dropna()
     sub = add_state_abbrev(sub)
 
@@ -716,26 +763,24 @@ def figure_fertility_map_small_multiples(
     ),
     out_path: str = "figures/phase2_map_fertility_rate_by_race.png",
 ):
-    """Side-by-side state maps of teen_fertility_rate, one panel per race, on
-    a shared color scale. Covers every race in FERTILITY_ELIGIBLE_RACES --
-    the same set the phase3 regression uses -- rather than an all-race rate
-    that CDC WONDER never provides (Hispanic has none; see module
-    docstring). Pacific Islander is listed last: it's the SPARSE_RACES
-    group excluded from the primary regression, so its panel is mostly gray
-    (12 of 51 states) -- shown here descriptively, consistent with how the
-    design doc treats it everywhere else."""
+    """One map of teen_fertility_rate per race group, all on a shared color
+    scale. Used instead of a single all-races map because CDC WONDER does
+    not provide an all-races (Total) fertility rate for this query.
+
+    Pacific Islander is shown last; most states have no value for this
+    group, so its panel is mostly gray. Saves a PNG and an HTML version and
+    returns the HTML path."""
     sub = df[df["race_ethnicity"].isin(races)][
         ["state", "race_ethnicity", "teen_fertility_rate"]
     ].dropna()
     sub = add_state_abbrev(sub)
 
-    # Color scale is scaled to the non-sparse races only: Pacific Islander's
-    # small-population estimates (e.g. Arkansas at ~89/1,000, from 230
-    # births over a base of 2,570) are individually "reliable" per the
-    # source's own flag but volatile enough that including them here would
-    # wash out the color resolution for every other panel. Its cells still
-    # plot on the shared scale -- they just clip to the darkest color
-    # instead of stretching it.
+    # The color range is set from the non-sparse groups only. Pacific
+    # Islander rates come from very small populations and include extreme
+    # values (e.g. Arkansas at about 89 per 1,000, from 230 births to a base
+    # population of 2,570); letting them set the range would flatten the
+    # colors in every other panel. Values above the range show in the
+    # darkest color.
     scale_sub = sub[~sub["race_ethnicity"].isin(SPARSE_RACES)]
     fig = px.choropleth(
         sub, locations="state_abbrev", locationmode="USA-states",
@@ -763,8 +808,10 @@ def figure_fertility_map_small_multiples(
 
 
 def figure_disparity_map(gaps: pd.DataFrame, comparison: str, title: str, out_path: str):
-    """Choropleth of the racial dropout-rate gap itself (not a raw rate) --
-    shows where the disparity is largest, not just where dropout is highest."""
+    """Choropleth of one racial dropout gap (e.g. "Black vs White") by
+    state, on a diverging scale centered at zero, showing where the gap is
+    largest rather than where dropout is highest. Saves a PNG and an HTML
+    version and returns the HTML path."""
     sub = gaps[gaps["comparison"] == comparison][["state", "dropout_rate_gap_pp"]].dropna()
     sub = add_state_abbrev(sub)
 
@@ -790,6 +837,8 @@ def figure_disparity_map(gaps: pd.DataFrame, comparison: str, title: str, out_pa
 
 
 def _format_regression_summary(models: dict) -> str:
+    """Join the full statsmodels summaries of the ladder models into one
+    text report, written to results/phase3_regression_summary.txt."""
     lines = ["Full model output for the regression ladder (tables/phase3_regression_ladder.csv).",
              "All models: WLS weighted by 1/dropout_se^2, standard errors clustered by state."]
     for label, m in models.items():
@@ -801,6 +850,7 @@ def _format_regression_summary(models: dict) -> str:
 if __name__ == "__main__":
     df = load_master()
 
+    # Phase 1: data quality and descriptive statistics
     quality_report = phase1_data_quality(df)
     quality_report.to_csv("results/phase1_data_quality_report.csv", index=False)
     print(quality_report.to_string(index=False))
@@ -809,6 +859,7 @@ if __name__ == "__main__":
     summary_stats.to_csv("tables/phase1_summary_statistics.csv", index=False)
     figure_distributions_by_race(df)
 
+    # Phase 2: disparities and maps
     gaps = phase2_disparity_gaps(df)
     gaps.to_csv("tables/phase2_racial_disparity_gaps.csv", index=False)
     figure_disparity_gaps(gaps)
@@ -816,12 +867,8 @@ if __name__ == "__main__":
     figure_state_map(df, "dropout_rate", "Total",
                       "High-school status dropout rate by state (2017-2021)",
                       "Dropout rate (%)", "figures/phase2_map_dropout_rate.png")
-    # No "Total" fertility value exists -- CDC WONDER reports single-race
-    # breakdowns only, never an all-race combined rate (unlike NCES dropout
-    # data, which does have a Total row). Small multiples across every
-    # FERTILITY_ELIGIBLE_RACES group on a shared color scale, rather than a
-    # single race's map, so the figure speaks to disparity across all
-    # comparison groups instead of standing in for a rate that doesn't exist.
+    # There is no all-races fertility rate to map (WONDER has no Total row),
+    # so fertility is shown as one map per race group instead.
     figure_fertility_map_small_multiples(df)
     figure_disparity_map(gaps, "Hispanic vs White",
                          "Hispanic-White dropout-rate gap by state",
@@ -837,6 +884,7 @@ if __name__ == "__main__":
     ])
     rankings.to_csv("tables/phase2_state_rankings.csv", index=False)
 
+    # Phase 3: association between teen fertility and dropout
     correlation = phase3_correlation(df)
     correlation.to_csv("tables/phase3_correlation.csv", index=False)
     print("\n" + correlation.to_string(index=False))
@@ -876,4 +924,4 @@ if __name__ == "__main__":
     print(diagnostic_tests.to_string(index=False))
     figure_regression_diagnostics(df)
 
-    print("\nOutputs -> tables/, results/, figures/ (see README 'Running the pipeline')")
+    print("\nOutputs written to tables/, results/ and figures/ (listed in the README).")
